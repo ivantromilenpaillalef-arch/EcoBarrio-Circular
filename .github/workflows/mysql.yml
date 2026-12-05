@@ -1,0 +1,84 @@
+
+name: Verificar EcoBarrio en MySQL 8.4
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Iniciar MySQL
+        run: |
+          docker run -d --name eco-mysql \
+            -e MYSQL_ROOT_PASSWORD=EcoCI_only_2026 mysql:8.4
+
+          for i in $(seq 1 90); do
+            if docker exec eco-mysql mysql -h127.0.0.1 -uroot -pEcoCI_only_2026 -Nse 'SELECT 1' >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+
+          docker logs eco-mysql
+          exit 1
+
+      - name: Instalar base de datos
+        run: |
+          set -o pipefail
+          docker exec -i eco-mysql mysql -uroot -pEcoCI_only_2026 --table < EcoBarrio_Circular_Completo.sql | tee instalacion.txt
+
+      - name: Ejecutar pruebas automaticas
+        run: |
+          set -o pipefail
+          docker exec -i eco-mysql mysql -uroot -pEcoCI_only_2026 --table < 09_Verificacion_Automatica.sql | tee pruebas.txt
+
+      - name: Comprobar permisos del monitor
+        run: |
+          set -euo pipefail
+
+          root_mysql() { docker exec -i eco-mysql mysql -uroot -pEcoCI_only_2026 "$@"; }
+          monitor_mysql() { docker exec -i eco-mysql mysql -umonitor_demo -pEcoMonitorCI_only_2026 "$@"; }
+
+          root_mysql <<'SQL'
+          CREATE USER 'monitor_demo'@'localhost' IDENTIFIED BY 'EcoMonitorCI_only_2026';
+          GRANT 'monitor_terreno' TO 'monitor_demo'@'localhost';
+          SET DEFAULT ROLE 'monitor_terreno' TO 'monitor_demo'@'localhost';
+          SQL
+
+          monitor_mysql --table ecobarrio_circular <<'SQL'
+          SELECT * FROM vw_monitor_sesion;
+          SELECT * FROM vw_socios_identificacion;
+          START TRANSACTION;
+          INSERT INTO entrega(id_socio,id_monitor,id_punto_acopio) VALUES(1,1,4);
+          SET @e=LAST_INSERT_ID();
+          INSERT INTO detalle_entrega(id_entrega,id_material,peso_kg) VALUES(@e,1,5);
+          ROLLBACK;
+          SQL
+
+          if monitor_mysql ecobarrio_circular -e 'UPDATE material SET puntos_kg=999 WHERE id_material=1' >denegado.txt 2>&1; then
+            echo 'ERROR: modificacion no autorizada permitida'
+            exit 1
+          fi
+
+          cat denegado.txt
+          grep -E 'ERROR (1142|1143)' denegado.txt
+
+          root_mysql --table -e "SHOW GRANTS FOR 'monitor_demo'@'localhost' USING 'monitor_terreno'" | tee permisos.txt
+
+      - name: Guardar evidencias
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidencias-mysql
+          path: |
+            instalacion.txt
+            pruebas.txt
+            denegado.txt
+            permisos.txt
+          if-no-files-found: warn
